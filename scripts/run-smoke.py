@@ -1,10 +1,16 @@
+import hashlib
 import ipaddress
 import json
 import os
 import subprocess
+import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path
+
+sys.dont_write_bytecode = True
+from conformance import CASES, NATIVE_FRAMING, NATIVE_HEAVY_DUPLICATES
 
 ROOT = Path(__file__).resolve().parent.parent
 COMPOSE = ROOT / "docker-compose.yaml"
@@ -34,6 +40,7 @@ def run(mode, config_file):
     env = os.environ | {"WARDEN_ENVOY_CONFIG": str(config_file), "WARDEN_TEST_MODE": mode}
     compose = ["docker", "compose", "--profile", "test", "-f", str(COMPOSE), "-p", project]
     client_id = None
+    started_mono, started_wall = time.monotonic(), time.time()
     try:
         subprocess.run(compose + ["up", "-d", "--no-build", "backend", "envoy"], env=env, check=True)
         backend_id = subprocess.check_output(compose + ["ps", "-q", "backend"], env=env, text=True).strip()
@@ -45,6 +52,8 @@ def run(mode, config_file):
         assert set(backend["NetworkSettings"]["Networks"]) == {backend_name}, backend
         assert set(envoy["NetworkSettings"]["Networks"]) == {frontend_name, backend_name}, envoy
         assert all(container["State"]["Running"] and no_published_ports(container) for container in (backend, envoy))
+        version = subprocess.check_output(compose + ["exec", "-T", "envoy", "envoy", "--version"], env=env, text=True).strip()
+        print(f"{mode}: Envoy image={envoy['Image']} version={version}")
         subnets = [ipaddress.ip_network(item["Subnet"]) for network in networks if network["Name"] == backend_name
                    for item in network["IPAM"]["Config"] if item.get("Subnet")]
         attachment = backend["NetworkSettings"]["Networks"][backend_name]
@@ -84,6 +93,10 @@ def run(mode, config_file):
         assert not any(path.is_symlink() or path.is_socket() for path in (ROOT / "scripts").rglob("*"))
         exit_code = subprocess.check_output(["docker", "wait", client_id], text=True, timeout=120).strip()
         subprocess.run(["docker", "logs", client_id], check=True)
+        elapsed_mono = time.monotonic() - started_mono
+        elapsed_wall = time.time() - started_wall
+        if mode == "native" and (elapsed_wall < 0 or max(elapsed_mono, elapsed_wall) >= 55 or abs(elapsed_wall - elapsed_mono) > 1):
+            raise RuntimeError("inconclusive: native startup or clock uncertainty may cross a refill interval")
         if exit_code != "0":
             raise RuntimeError(f"client exited with status {exit_code}")
         backend_after = json.loads(subprocess.check_output(["docker", "inspect", backend_id], text=True))[0]
@@ -97,6 +110,8 @@ def run(mode, config_file):
             expected = [(1, True), (2, True), (9, True)]
         elif mode == "shadow":
             expected = [(1, True), (2, True), (3, True), (None, False), (None, True), (9, True)]
+        elif mode == "native":
+            expected = [(1, True), (2, True)]
         else:
             expected = [(1, True), (2, True), (3, True)]
         assert observed == expected, (observed, expected)
@@ -104,7 +119,28 @@ def run(mode, config_file):
         if mode == "baseline":
             assert any(item["method"] == "debug_traceTransaction" and item["id"] == 5 for item in records), records
         else:
-            assert not any(item["method"] in ("debug_traceTransaction", "admin_addPeer", "personal_unlockAccount", "miner_start") for item in records), records
+            assert not any(item["method"] in ("debug_traceTransaction", "debug_\ntrace", "admin_addPeer", "personal_unlockAccount", "miner_start") for item in records), records
+        if mode in ("native", "enforce"):
+            arrival_reader = "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8545/arrivals', timeout=3).read().decode())"
+            arrivals = json.loads(subprocess.check_output(compose + ["exec", "-T", "backend", "python3", "-c", arrival_reader], env=env, text=True))
+            hashes = {item["sha256"] for item in arrivals}
+            for case in CASES:
+                forwarded = case.native_status in (200, 204) if mode == "native" else case.warden_forward
+                observed = hashlib.sha256(case.body.encode()).hexdigest() in hashes
+                assert observed == forwarded, (mode, case.name, forwarded, observed)
+            print(f"{mode}: shared conformance completed-body observations passed")
+        if mode == "native":
+            assert {item["id"] for item in records if not isinstance(item["id"], (dict, list))} >= {30, 31, 32, 301}, records
+            for name, body, status in NATIVE_HEAVY_DUPLICATES:
+                received = hashlib.sha256(body.encode()).hexdigest() in hashes
+                assert received == (status == 200), (name, received)
+                print(f"native duplicate {name}: completed mock receipt={received}")
+            for name, body in NATIVE_FRAMING.items():
+                received = hashlib.sha256(body).hexdigest() in hashes
+                expected_receipt = name in ('length control', 'chunked control', 'trailers')
+                assert received == expected_receipt, (name, expected_receipt, received, arrivals)
+                print(f"native framing {name}: completed mock receipt={received}")
+            assert hashlib.sha256(b'{"jsonrpc":"2.0","id":41}').hexdigest() not in hashes, arrivals
         print(f"{mode}: trusted backend observer passed")
         logs = subprocess.run(
             compose + ["logs", "--no-color", "--no-log-prefix", "envoy"],
@@ -114,9 +150,9 @@ def run(mode, config_file):
         for line in logs.splitlines():
             if "warden_event " in line:
                 events.append(json.loads(line.split("warden_event ", 1)[1]))
-        if mode == "baseline":
+        if mode in ("baseline", "native"):
             assert not events, events
-            print("baseline: no WARDeN decision events")
+            print(f"{mode}: no WARDeN decision events")
             return
         heavy = [event for event in events if event.get("method") == "eth_getBlockReceipts"]
         decisions = [event["decision"] for event in heavy]
@@ -127,7 +163,8 @@ def run(mode, config_file):
             assert decisions.count("allow") == 3, decisions
             assert decisions.count("deny" if mode == "enforce" else "would_deny") == 3, decisions
             assert all(event["reason"] == ("within_budget" if event["decision"] == "allow" else "admission_limit") for event in heavy), heavy
-        assert sum(event.get("reason") == "invalid_request" for event in events) == 8, events
+        conformance_invalid = sum(case.warden_status == 400 for case in CASES) if mode == "enforce" else 0
+        assert sum(event.get("reason") == "invalid_request" for event in events) == 8 + conformance_invalid, events
         assert sum(event.get("reason") == "incomplete_body" for event in events) == 1, events
         assert sum(event.get("reason") == "body_limit" for event in events) == 0, events
         assert len({event["context_id"] for event in events}) == len(events), events
@@ -160,9 +197,11 @@ def run(mode, config_file):
 
 with tempfile.TemporaryDirectory(prefix="warden-smoke-") as directory:
     config_file = Path(directory) / "envoy.yaml"
-    for mode in ("baseline", "enforce", "shadow", "static_shadow"):
+    for mode in ("native", "baseline", "enforce", "shadow", "static_shadow"):
         if mode == "baseline":
             rendered = baseline
+        elif mode == "native":
+            rendered = (ROOT / "envoy/native.yaml").read_text()
         else:
             admission_mode = "enforce" if mode == "static_shadow" else mode
             rendered = config.replace(marker, f'"mode": "{admission_mode}"')
