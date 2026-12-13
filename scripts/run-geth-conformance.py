@@ -18,7 +18,9 @@ PROJECT = 'warden-geth-' + uuid.uuid4().hex
 PYTHON = 'python:3.14-slim'
 ENVOY = 'envoyproxy/envoy:v1.31-latest'
 NETCHECK = (ROOT / 'scripts/geth_netcheck.py').read_text()
-CLIENT = NETCHECK + '\n' + (ROOT / 'scripts/geth_client.py').read_text()
+RECEIPT = (ROOT / 'scripts/geth_receipt.py').read_text()
+CLIENT = NETCHECK + '\n' + (ROOT / 'scripts/geth_client.py').read_text().replace('from geth_receipt import quantity, validate_receipt', RECEIPT)
+SEED = NETCHECK + '\n' + (ROOT / 'scripts/geth_seed.py').read_text().replace('from geth_receipt import SENDER, RECIPIENT, PRIORITY, MAX_FEE, hash_value, quantity, validate_receipt', RECEIPT)
 COMMON = ['--pull', 'never', '--label', f'{LABEL}={PROJECT}', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges']
 
 
@@ -86,10 +88,45 @@ def verify_anchor(anchor, python_id, command):
 def verify_peer(peer, anchor, namespace, image_id, mounts, command, entrypoint):
     obj = inspect(peer)
     audited(obj, image_id, 'container:' + anchor, mounts, command, entrypoint, True)
+    require(obj['Id'] == peer, 'peer identity mismatch')
     output = docker('exec', peer, '/bin/sh', '-c', 'readlink /proc/self/ns/net; cat /etc/resolv.conf')
     first, separator, resolver = output.partition('\n')
     require(separator and first == namespace, 'peer network namespace differs from anchor')
     check_runtime_dns(resolver)
+    return obj['State']['StartedAt']
+
+
+def seed(anchor, geth_id, namespace, started, geth_started, python_id, geth_image_id, anchor_cmd):
+    def verify():
+        require(verify_anchor(anchor, python_id, anchor_cmd) == (namespace, started), 'anchor changed around seed')
+        require(verify_peer(geth_id, anchor, namespace, geth_image_id, [], GETH_ARGS, ['geth']) == geth_started,
+                'Geth changed around seed')
+    verify()
+    try:
+        output = docker('exec', anchor, 'python', '-c', SEED, namespace, timeout=120)
+    except BaseException as original:
+        errors = []
+        for name, container in (('Geth', geth_id), ('anchor', anchor)):
+            try:
+                obj = owned(container)
+                if obj['State']['Running']:
+                    docker('stop', '--time', '1', container, timeout=5)
+                require(not owned(container)['State']['Running'], name + ' still running')
+            except Exception as error:
+                errors.append(name + ': ' + str(error))
+        if errors:
+            message = 'seed failure; emergency stop/inspection failures: ' + '; '.join(errors)
+            print(message, file=sys.stderr, flush=True)
+            raise original from RuntimeError(message)
+        raise
+    verify()
+    require(len(output.encode()) <= 65536, 'seed manifest too large')
+    manifest = json.loads(output)
+    require(isinstance(manifest, dict) and set(manifest) == {'blockHash', 'receipts'}
+            and isinstance(manifest['blockHash'], str) and isinstance(manifest['receipts'], list)
+            and manifest['receipts'], 'invalid seed manifest')
+    print('seed manifest:', output, flush=True)
+    return output
 
 
 def owned(container):
@@ -201,8 +238,8 @@ def main():
     audited(inspect(geth_id), geth['Id'], 'container:' + anchor, [], GETH_ARGS, ['geth'], False)
     require(verify_anchor(anchor, python['Id'], anchor_cmd) == (namespace, started), 'anchor changed before Geth start')
     docker('start', geth_id)
-    verify_peer(geth_id, anchor, namespace, geth['Id'], [], GETH_ARGS, ['geth'])
-    require(verify_anchor(anchor, python['Id'], anchor_cmd) == (namespace, started), 'anchor changed')
+    geth_started = verify_peer(geth_id, anchor, namespace, geth['Id'], [], GETH_ARGS, ['geth'])
+    manifest = seed(anchor, geth_id, namespace, started, geth_started, python['Id'], geth['Id'], anchor_cmd)
     require(not docker('volume', 'ls', '-q', '--filter', 'name=^' + PROJECT + '$'), 'volume name already exists')
     require(docker('volume', 'create', '--label', f'{LABEL}={PROJECT}', PROJECT) == PROJECT, 'volume creation failed')
     with tempfile.TemporaryDirectory(prefix=PROJECT + '-') as temp:
@@ -220,7 +257,7 @@ def main():
             docker('start', envoy_id)
             verify_peer(envoy_id, anchor, namespace, envoy['Id'], mounts, envoy_cmd, ['envoy'])
             verify_peer(geth_id, anchor, namespace, geth['Id'], [], GETH_ARGS, ['geth'])
-            client_cmd = ['python', '-c', CLIENT, mode, socket_path, namespace]
+            client_cmd = ['python', '-c', CLIENT, mode, socket_path, namespace, manifest]
             client_id = create(mode + '-client', ['--network', 'none', '--dns', '127.0.0.1', '--mount', f'type=volume,src={PROJECT},dst=/sockets,readonly', python['Id'], *client_cmd])
             audited(inspect(client_id), python['Id'], 'none', [('volume', PROJECT, '/sockets', False)], client_cmd, None, False)
             docker('start', client_id)
@@ -259,6 +296,8 @@ def run():
             cleanup(failed=True)
         except Exception as cleanup_error:
             print(str(cleanup_error), file=sys.stderr, flush=True)
+            if original.__cause__ is not None:
+                cleanup_error.__cause__ = original.__cause__
             raise original from cleanup_error
         raise
     else:

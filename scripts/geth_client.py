@@ -5,6 +5,8 @@ import socket
 import sys
 import time
 
+from geth_receipt import quantity, validate_receipt
+
 
 class UnixHTTP(http.client.HTTPConnection):
     def __init__(self, path):
@@ -45,7 +47,19 @@ def error_response(response):
 def main():
     if not __debug__:
         raise RuntimeError('assertions must be enabled')
-    mode, path, anchor_namespace = sys.argv[1:]
+    mode, path, anchor_namespace, raw_manifest = sys.argv[1:]
+    assert len(raw_manifest.encode()) <= 65536, 'manifest too large'
+    manifest = json.loads(raw_manifest)
+    assert (isinstance(manifest, dict) and set(manifest) == {'blockHash', 'receipts'}
+            and isinstance(manifest['blockHash'], str) and len(manifest['blockHash']) == 66
+            and manifest['blockHash'].startswith('0x') and all(c in '0123456789abcdef' for c in manifest['blockHash'][2:])
+            and isinstance(manifest['receipts'], list) and manifest['receipts']
+            and all(isinstance(receipt, dict) and receipt.get('blockHash') == manifest['blockHash'] for receipt in manifest['receipts'])), 'invalid manifest'
+    cumulative_gas = 0
+    for index, receipt in enumerate(manifest['receipts']):
+        validate_receipt(receipt, receipt.get('transactionHash'))
+        cumulative_gas += quantity(receipt['gasUsed'])
+        assert receipt['transactionIndex'] == hex(index) and quantity(receipt['cumulativeGasUsed']) == cumulative_gas, 'invalid manifest receipt sequence'
     client_namespace = netcheck()
     if client_namespace == anchor_namespace:
         raise RuntimeError('client shares the Geth network namespace')
@@ -71,12 +85,14 @@ def main():
     else:
         raise RuntimeError('Geth/Envoy startup timeout')
     response = json.loads(body)
-    assert success(response) and isinstance(response['result'], str) and response['result'].startswith('Geth/v1.17.11-'), response
+    assert success(response) and isinstance(response['result'], str) and response['result'].startswith('Geth/v1.17.11-stable-8f1cb155/'), response
     version_response = response
-    for method, params, expected in [('eth_chainId', [], '0x539'), ('eth_getBlockReceipts', ['latest'], [])]:
+    for method, params, expected in [('eth_chainId', [], '0x539'), ('eth_getBlockReceipts', [manifest['blockHash']], manifest['receipts'])]:
         status, body = rpc(path, method, params)
         response = json.loads(body)
-        assert status == 200 and success(response) and response['result'] == expected, (method, status, response)
+        assert (status == 200 and success(response)
+                and json.dumps(response['result'], sort_keys=True, separators=(',', ':'))
+                == json.dumps(expected, sort_keys=True, separators=(',', ':'))), (method, status, response)
         print(method, response, flush=True)
     print('web3_clientVersion', version_response, flush=True)
     status, body = rpc(path, 'debug_traceTransaction', [])
