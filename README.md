@@ -3,8 +3,12 @@
 A research prototype for method-aware admission and decision evidence in a Proxy-WASM HTTP filter. The local testbed uses standalone Envoy and a synthetic JSON-RPC backend; it is not a production gateway, an Istio deployment, or evidence of node protection or performance.
 
 ```text
-client -> Envoy + WARDeN -> synthetic backend
+client -> [internal frontend] -> Envoy + WARDeN -> [internal backend] -> synthetic backend
 ```
+
+The client connects only to the frontend network, the backend only to the backend network, and Envoy to both. There are no published ports. A trusted host-side test runner uses `docker compose exec` to read the mock backend's `/seen` endpoint; the client has no Docker socket. The test proxy route accepts only `POST /`, not the observer endpoint.
+
+The client sets `ndots:1` with a root-only DNS search configuration so Docker's resolver on the tested runtime returns a no-address result for the unavailable single-label `backend` name while resolving `envoy`. The smoke check verifies the effective resolver options and fails on a temporary resolver error or unexpected backend resolution. This DNS option does not prevent forwarding of dotted names and is not an Internet-egress control; behavior can vary with Docker and resolver versions.
 
 ## Policy
 
@@ -27,6 +31,10 @@ The counter is shared across streams of **one filter root/worker**, not keyed by
 
 The configured Envoy native buffer runs **before** WARDeN and limits request bodies to 64 KiB. WARDeN requires a complete body callback and rejects unexpected partial callbacks or request trailers rather than inspecting a prefix. The buffer may return HTTP 413 before WARDeN runs, so such rejections do not produce a `warden_event`; its deployment and overhead are part of the system. WARDeN rejects malformed JSON-RPC, duplicate known top-level fields and batches, and requires `params`, if present, to be an array or object. It does not establish full parser equivalence with a real node. A denied valid notification has HTTP 204 and no JSON-RPC response body; a request with explicit `id: null` receives a JSON-RPC error with `id: null`. These choices and unsupported forms can affect compatibility.
 
+## Buffer-only reference
+
+`envoy/buffer-only.yaml` keeps the same route and 64 KiB Envoy buffer but removes WARDeN and its static/admission rules. It is an **unprotected overhead reference**, not an equivalent security baseline. The smoke runner verifies the configuration differs only by the WASM filter and checks that three target-method requests and a `debug` request reach the mock; it does not measure performance. Native rate-limit and eRPC comparisons remain future work.
+
 ## Decision evidence
 
 Each inspected request emits a `warden_event` JSON object in the Envoy log, with method, decision (`allow`, `deny`, or `would_deny`), reason, and Proxy-WASM context ID. Invalid requests have a null method. Methods longer than 128 characters are truncated and marked. Parameters and JSON-RPC IDs are not logged; identity is `null` because this testbed does not authenticate a workload. Context IDs are scoped to the proxy runtime and must not be treated as globally unique across restarts or replicas. The event is a decision, not proof of backend dispatch, response outcome, malicious intent, or transaction inclusion. Log delivery and retention are not guaranteed.
@@ -40,6 +48,8 @@ just check  # unit tests, WASM build, formatting and Compose validation
 just test   # check, then isolated Envoy/backend/client smoke tests
 ```
 
-The smoke test creates uniquely named temporary Compose projects and internal networks without published ports. It exercises enforced and shadow admission, static-policy shadow precedence, independent backend observations, invalid input, notification handling, window reset and structured evidence. It removes only its own Compose resources; forced termination or cleanup failure may leave resources behind. No real node, public RPC or real funds are used. Existing images use mutable tags; record image IDs and pin versions before any research measurement.
+The smoke test creates uniquely named temporary Compose projects and internal networks without published ports. It inspects the running network attachments, verifies an allowed proxy request and backend observation, attempts direct access to each actual private backend IP from the frontend client, and checks that `/seen` is not exposed through Envoy. It also exercises the buffer-only reference, enforced and shadow admission, static-policy shadow precedence, invalid input, notification handling, window reset and structured evidence. The mock observer records only requests it successfully parses, so missing malformed requests do not prove non-receipt. Cleanup is checked per project; forced termination or cleanup failure may leave resources behind. No real node, public RPC or real funds are used. Existing images use mutable tags; record image IDs and pin versions before any research measurement.
+
+Docker `internal` networks reduce ordinary external routing, but are not a complete offline-security guarantee: the host/gateway, Docker's DNS and daemon, or additional attached networks can provide other paths. The host and test runner remain trusted. This smoke test does not establish isolation from those paths or measure the cost of the policy.
 
 The Envoy HTTP Wasm filter's [security posture](https://www.envoyproxy.io/docs/envoy/v1.31.0/api-v3/extensions/filters/http/wasm/v3/wasm.proto) is documented as unknown and recommended only for trusted upstream and downstream. The testbed does not establish safety for adversarial traffic or coverage of bypass paths, WebSocket, IPC, Engine API or peer-to-peer traffic.

@@ -18,7 +18,11 @@ static_resources:
             - name: rpc
               domains: ["*"]
               routes:
-              - match: { prefix: "/" }
+              - match:
+                  path: "/"
+                  headers:
+                  - name: ":method"
+                    string_match: { exact: "POST" }
                 route: { cluster: rpc_backend, timeout: 5s }
           http_filters:
           - name: envoy.filters.http.buffer

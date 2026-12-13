@@ -9,6 +9,8 @@ lock = Lock()
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path != "/seen":
+            with lock:
+                seen.append({"method": "GET", "id": None, "has_id": False, "path": self.path})
             self.send_error(404)
             return
         with lock:

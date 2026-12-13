@@ -5,7 +5,7 @@ services:
     command: ["python3", "/test/backend.py"]
     volumes:
       - ./scripts:/test:ro
-    networks: [lab]
+    networks: [backend_net]
 
   envoy:
     image: envoyproxy/envoy:v1.31-latest
@@ -15,19 +15,23 @@ services:
       - ${WARDEN_ENVOY_CONFIG:-./envoy/envoy.yaml}:/etc/envoy/envoy.yaml:ro
       - ./filter/target/wasm32-wasip1/release/eth_rpc_filter.wasm:/etc/envoy/filter.wasm:ro
     depends_on: [backend]
-    networks: [lab]
+    networks: [frontend, backend_net]
 
   client:
     image: python:3.14-slim
     pull_policy: never
+    dns_opt: ["ndots:1"]
+    dns_search: ["."]
     profiles: [test]
     command: ["python3", "/test/smoke-test.py"]
     environment:
       - WARDEN_TEST_MODE
     volumes:
       - ./scripts:/test:ro
-    networks: [lab]
+    networks: [frontend]
 
 networks:
-  lab:
+  frontend:
+    internal: true
+  backend_net:
     internal: true

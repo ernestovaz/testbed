@@ -1,15 +1,20 @@
+import errno
 import http.client
 import json
 import os
+import socket
 import time
+
+if not __debug__:
+    raise RuntimeError("smoke checks require assertions to be enabled")
 
 MODE = os.environ["WARDEN_TEST_MODE"]
 METHOD = "eth_getBlockReceipts"
 
 
-def send(body):
+def send(body, method="POST", path="/"):
     conn = http.client.HTTPConnection("envoy", 10000, timeout=3)
-    conn.request("POST", "/", body, {"Content-Type": "application/json"})
+    conn.request(method, path, body, {"Content-Type": "application/json"})
     response = conn.getresponse()
     result = response.status, response.read()
     conn.close()
@@ -54,16 +59,6 @@ def request(method, request_id=..., params=None):
     return send(json.dumps(body))
 
 
-def seen():
-    conn = http.client.HTTPConnection("backend", 8545, timeout=3)
-    conn.request("GET", "/seen")
-    response = conn.getresponse()
-    assert response.status == 200
-    result = json.loads(response.read())
-    conn.close()
-    return result
-
-
 def expect(status, actual):
     assert actual[0] == status, (status, actual)
     return actual[1]
@@ -80,6 +75,48 @@ for attempt in range(40):
 else:
     raise AssertionError("proxy did not forward the ready request")
 
+resolver = [line.split("#", 1)[0].split() for line in open("/etc/resolv.conf", encoding="utf-8")]
+searches = [line[1:] for line in resolver if line and line[0] in ("search", "domain")]
+options = [option for line in resolver if line and line[0] == "options" for option in line[1:]]
+assert all(search in ([], ["."]) for search in searches), searches
+if not searches or searches[-1] == []:
+    assert "." not in socket.gethostname().rstrip("."), "hostname may supply an implicit DNS search domain"
+assert [option for option in options if option.startswith("ndots:")] == ["ndots:1"], options
+assert not os.environ.get("LOCALDOMAIN") and not os.environ.get("RES_OPTIONS")
+
+addresses = json.loads(os.environ["WARDEN_BACKEND_IPS"])
+assert addresses, "no backend address supplied"
+frontend_ip = os.environ["WARDEN_ENVOY_IP"]
+frontend_resolved = {item[4][0] for item in socket.getaddrinfo("envoy", 10000, type=socket.SOCK_STREAM)}
+assert frontend_ip in frontend_resolved, (frontend_ip, frontend_resolved)
+try:
+    resolved = {item[4][0] for item in socket.getaddrinfo("backend", 8545, type=socket.SOCK_STREAM)}
+except socket.gaierror as error:
+    if error.errno not in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", socket.EAI_NONAME)):
+        raise RuntimeError(f"backend DNS lookup was not a definitive negative: {error}") from error
+    dns_result = f"no address: {error}"
+else:
+    raise AssertionError(f"backend name unexpectedly resolved from frontend: {sorted(resolved)}")
+for address in addresses:
+    try:
+        connection = socket.create_connection((address, 8545), timeout=1)
+    except OSError as error:
+        if not isinstance(error, TimeoutError) and error.errno not in (
+            errno.ECONNREFUSED, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ETIMEDOUT
+        ):
+            raise RuntimeError(f"inconclusive direct probe for {address}: {error}") from error
+        print(f"direct probe for {address}: {type(error).__name__} ({error.errno})")
+        continue
+    connection.close()
+    raise AssertionError(f"client reached backend directly at {address}")
+print(f"frontend Envoy DNS: {sorted(frontend_resolved)}; backend DNS {dns_result}")
+print(f"direct TCP to backend private addresses did not connect: {addresses}")
+
+probe = json.dumps({"jsonrpc": "2.0", "method": "eth_chainId", "id": 90})
+expect(404, send(probe, "GET", "/seen"))
+expect(404, send(probe, "POST", "/seen"))
+expect(404, send(probe, "GET", "/"))
+
 first = b'{"jsonrpc":"2.0",'
 second = b'"id":70,"method":"eth_chainId"}'
 expect(200, split_request(first, second))
@@ -87,9 +124,13 @@ expect(200, split_request(first, b'"id":72,"method":"eth_chainId"}', chunked=Tru
 complete = b'{"jsonrpc":"2.0","id":71,"method":"eth_chainId"}'
 expect(413, split_request(complete, b' ' * 65537))
 expect(413, split_request(complete, b' ' * 65537, chunked=True))
+if MODE == "baseline":
+    for request_id in (1, 2, 3):
+        expect(200, request(METHOD, request_id, ["latest"]))
+    expect(200, request("debug_traceTransaction", 5, []))
+    print("buffer-only: RPC requests forwarded without method policy")
+    raise SystemExit(0)
 expect(400, split_request(first, b'"id":73,"method":"eth_chainId"}', chunked=True, trailers=True))
-assert {item["id"] for item in seen()} >= {70, 72}
-assert not any(item["id"] in (71, 73) for item in seen())
 expect(200, request("m" * 130, 81, ["do-not-log-this-secret"]))
 
 assert json.loads(expect(400, send('not json')))["error"]["code"] == -32700
@@ -117,7 +158,6 @@ if MODE != "static_shadow":
 if MODE == "static_shadow":
     for request_id in (1, 2, 3):
         expect(200, request(METHOD, request_id, ["latest"]))
-    assert [item["id"] for item in seen() if item["method"] == METHOD] == [1, 2, 3]
     print("static shadow: blocked policy produces only static-policy decisions")
     raise SystemExit(0)
 
@@ -151,17 +191,6 @@ expect(200, request("eth_chainId", 4, []))
 expect(200, request("eth_getblockreceipts", 6, ["latest"]))
 assert json.loads(expect(403, request("debug_traceTransaction", 5, [])))["error"]["code"] == -32601
 
-records = seen()
-heavy = [record for record in records if record["method"] == METHOD]
-if MODE == "enforce":
-    assert [(item["id"], item["has_id"]) for item in heavy] == [(1, True), (2, True)], heavy
-else:
-    assert [(item["id"], item["has_id"]) for item in heavy] == [
-        (1, True), (2, True), (3, True), (None, False), (None, True)
-    ], heavy
-assert not any(record["method"] == "debug_traceTransaction" for record in records)
-
 time.sleep(10 - (time.time() % 10) + 0.1)
 expect(200, request(METHOD, 9, ["latest"]))
-assert any(item["id"] == 9 for item in seen())
 print(f"{MODE}: method budget, non-target traffic, notification and reset passed")
