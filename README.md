@@ -1,45 +1,45 @@
-# Protocol-aware WASM filter testbed
+# WARDeN admission testbed
 
-Tier 1 development environment for the protocol-aware security filter described in the paper and thesis.
-Ethereum JSON-RPC is the first protocol implementation and Anvil is the development backend.
-
-## Architecture
+A research prototype for method-aware admission and decision evidence in a Proxy-WASM HTTP filter. The local testbed uses standalone Envoy and a synthetic JSON-RPC backend; it is not a production gateway, an Istio deployment, or evidence of node protection or performance.
 
 ```text
-client → Envoy → JSON-RPC parser → operation rules → Anvil
+client -> Envoy + WARDeN -> synthetic backend
 ```
 
-The filter separates three responsibilities:
+## Policy
 
-- parse a JSON-RPC request into an operation context;
-- evaluate ordered operation or namespace rules;
-- return a JSON-RPC error when a rule blocks the operation.
+`envoy/envoy.yaml` configures ordered, first-match method/namespace rules. An unmatched method is blocked. `log_only` forwards a static-policy denial and records `would_deny`; it does not consume an admission budget.
 
-Rules are evaluated from top to bottom. Requests are blocked when no rule matches.
-Malformed JSON-RPC, batch requests, and bodies larger than 64 KiB are rejected rather than bypassing inspection.
+The optional `admission` object applies a fixed-window budget to **one exact, case-sensitive method**, after static policy allows the request:
 
-## Requirements
+```json
+{
+  "method": "eth_getBlockReceipts",
+  "max_requests": 2,
+  "window_seconds": 3,
+  "mode": "enforce"
+}
+```
 
-- Rust with the `wasm32-wasip1` target
-- Docker with Compose
-- `just`
-- `curl`
+Both numbers must be positive integers. The method must be nonempty, at most 256 bytes and not `*`. The first `max_requests` matching valid requests in each epoch-aligned window are admitted. Later attempts are denied with HTTP 429 and JSON-RPC error `-32001`; `shadow` mode instead forwards them and records `would_deny`. Other methods do not consume this budget. Omit `admission` to disable it. Example values are for the smoke test, not recommended production limits.
 
-## Development
+The counter is shared across streams of **one filter root/worker**, not keyed by client or authenticated identity. The Compose configuration explicitly uses one Envoy worker. Reconfiguration creates a new counter for new streams; in-flight streams retain their previous configuration and counter. Restart resets state. Multiple workers, filter instances or replicas do not share a budget. Epoch-aligned windows can admit bursts around a boundary; they are not sliding-window or concurrency limits. A backward host-clock step is clamped to the latest observed admission time; a forward jump can reset the window.
+
+The configured Envoy native buffer runs **before** WARDeN and limits request bodies to 64 KiB. WARDeN requires a complete body callback and rejects unexpected partial callbacks or request trailers rather than inspecting a prefix. The buffer may return HTTP 413 before WARDeN runs, so such rejections do not produce a `warden_event`; its deployment and overhead are part of the system. WARDeN rejects malformed JSON-RPC, duplicate known top-level fields and batches, and requires `params`, if present, to be an array or object. It does not establish full parser equivalence with a real node. A denied valid notification has HTTP 204 and no JSON-RPC response body; a request with explicit `id: null` receives a JSON-RPC error with `id: null`. These choices and unsupported forms can affect compatibility.
+
+## Decision evidence
+
+Each inspected request emits a `warden_event` JSON object in the Envoy log, with method, decision (`allow`, `deny`, or `would_deny`), reason, and Proxy-WASM context ID. Invalid requests have a null method. Methods longer than 128 characters are truncated and marked. Parameters and JSON-RPC IDs are not logged; identity is `null` because this testbed does not authenticate a workload. Context IDs are scoped to the proxy runtime and must not be treated as globally unique across restarts or replicas. The event is a decision, not proof of backend dispatch, response outcome, malicious intent, or transaction inclusion. Log delivery and retention are not guaranteed.
+
+## Check
+
+Requires `just`, Rust with `rustfmt` and `wasm32-wasip1`, Docker Compose, host Python 3.9 or newer and locally available `envoyproxy/envoy:v1.31-latest` and `python:3.14-slim` images. Image pulling is disabled in the Compose configuration.
 
 ```sh
-just unit     # parser and policy tests
-just build    # release WASM artifact
-just check    # tests, WASM build, and Compose validation
-just up       # build and start Envoy + Anvil
-just test     # end-to-end policy assertions
-just logs     # follow Envoy logs
-just down
+just check  # unit tests, WASM build, formatting and Compose validation
+just test   # check, then isolated Envoy/backend/client smoke tests
 ```
 
-Send an individual request through the filter with `just rpc eth_chainId` or directly to Anvil with `just rpc-direct eth_chainId`.
+The smoke test creates uniquely named temporary Compose projects and internal networks without published ports. It exercises enforced and shadow admission, static-policy shadow precedence, independent backend observations, invalid input, notification handling, window reset and structured evidence. It removes only its own Compose resources; forced termination or cleanup failure may leave resources behind. No real node, public RPC or real funds are used. Existing images use mutable tags; record image IDs and pin versions before any research measurement.
 
-## Current scope
-
-This slice implements deterministic allow/block rules for JSON-RPC operations and namespaces.
-Stateful rate limiting, anomaly detection, signatures, and additional protocol parsers are intentionally deferred until this baseline is measured and validated.
+The Envoy HTTP Wasm filter's [security posture](https://www.envoyproxy.io/docs/envoy/v1.31.0/api-v3/extensions/filters/http/wasm/v3/wasm.proto) is documented as unknown and recommended only for trusted upstream and downstream. The testbed does not establish safety for adversarial traffic or coverage of bypass paths, WebSocket, IPC, Engine API or peer-to-peer traffic.
