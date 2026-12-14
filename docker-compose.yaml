@@ -1,6 +1,6 @@
 services:
   backend:
-    image: python:3.14-slim
+    image: python@sha256:c845af9399020c7e562969a13689e929074a10fd057acd1b1fad06a2fb068e97
     pull_policy: never
     command: ["python3", "/test/backend.py"]
     volumes:
@@ -8,7 +8,7 @@ services:
     networks: [backend_net]
 
   envoy:
-    image: envoyproxy/envoy:v1.31-latest
+    image: envoyproxy/envoy@sha256:caa5b411be1633b90023592a34a7e010c933d6e60206c758f631485e53006865
     pull_policy: never
     command: ["envoy", "-c", "/etc/envoy/envoy.yaml", "--concurrency", "1"]
     volumes:
@@ -18,7 +18,7 @@ services:
     networks: [frontend, backend_net]
 
   client:
-    image: python:3.14-slim
+    image: python@sha256:c845af9399020c7e562969a13689e929074a10fd057acd1b1fad06a2fb068e97
     pull_policy: never
     dns_opt: ["ndots:1"]
     dns_search: ["."]

@@ -10,25 +10,10 @@ import uuid
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-from conformance import CASES, NATIVE_FRAMING, NATIVE_HEAVY_DUPLICATES
+from conformance import CASES, NATIVE_FRAMING, NATIVE_HEAVY_DUPLICATES, check_native_policy, native_elapsed
 
 ROOT = Path(__file__).resolve().parent.parent
 COMPOSE = ROOT / "docker-compose.yaml"
-config = (ROOT / "envoy/envoy.yaml").read_text()
-marker = '"mode": "enforce"'
-if not __debug__:
-    raise RuntimeError("smoke checks require assertions to be enabled")
-assert config.count(marker) == 1
-wasm = '          - name: envoy.filters.http.wasm\n'
-router = '          - name: envoy.filters.http.router\n'
-assert config.count(wasm) == 1 and config.count(router) == 1
-start = config.index(wasm)
-end = config.index(router, start)
-assert sum(line.startswith("          -") for line in config[start:end].splitlines()) == 1, "unexpected filter between WASM and router"
-baseline = (ROOT / "envoy/buffer-only.yaml").read_text()
-assert baseline == config[:start] + config[end:], "buffer-only configuration differs beyond the WASM filter"
-
-
 def no_published_ports(container):
     host = container["HostConfig"]
     ports = container["NetworkSettings"].get("Ports") or {}
@@ -53,7 +38,10 @@ def run(mode, config_file):
         assert set(envoy["NetworkSettings"]["Networks"]) == {frontend_name, backend_name}, envoy
         assert all(container["State"]["Running"] and no_published_ports(container) for container in (backend, envoy))
         version = subprocess.check_output(compose + ["exec", "-T", "envoy", "envoy", "--version"], env=env, text=True).strip()
-        print(f"{mode}: Envoy image={envoy['Image']} version={version}")
+        images = json.loads(subprocess.check_output(["docker", "image", "inspect", backend["Image"], envoy["Image"]], text=True))
+        for name, image in zip(("Python", "Envoy"), images):
+            print(f"{mode}: {name} image={image['Id']} platform={image['Os']}/{image['Architecture']} variant={image.get('Variant', 'not-reported')}")
+        print(f"{mode}: Envoy version={version}")
         subnets = [ipaddress.ip_network(item["Subnet"]) for network in networks if network["Name"] == backend_name
                    for item in network["IPAM"]["Config"] if item.get("Subnet")]
         attachment = backend["NetworkSettings"]["Networks"][backend_name]
@@ -93,10 +81,13 @@ def run(mode, config_file):
         assert not any(path.is_symlink() or path.is_socket() for path in (ROOT / "scripts").rglob("*"))
         exit_code = subprocess.check_output(["docker", "wait", client_id], text=True, timeout=120).strip()
         subprocess.run(["docker", "logs", client_id], check=True)
-        elapsed_mono = time.monotonic() - started_mono
-        elapsed_wall = time.time() - started_wall
-        if mode == "native" and (elapsed_wall < 0 or max(elapsed_mono, elapsed_wall) >= 55 or abs(elapsed_wall - elapsed_mono) > 1):
-            raise RuntimeError("inconclusive: native startup or clock uncertainty may cross a refill interval")
+        ended_mono, ended_wall = time.monotonic(), time.time()
+        elapsed_mono, elapsed_wall = ended_mono - started_mono, ended_wall - started_wall
+        if mode == "native":
+            print(f"native conformance qualification host startup-to-client-completion: "
+                  f"monotonic samples: {started_mono} {ended_mono} elapsed: {elapsed_mono} "
+                  f"wall samples: {started_wall} {ended_wall} elapsed: {elapsed_wall}")
+            native_elapsed(elapsed_mono, elapsed_wall)
         if exit_code != "0":
             raise RuntimeError(f"client exited with status {exit_code}")
         backend_after = json.loads(subprocess.check_output(["docker", "inspect", backend_id], text=True))[0]
@@ -195,22 +186,42 @@ def run(mode, config_file):
                 raise RuntimeError(f"incomplete cleanup for {project}: containers={remaining_containers}, networks={remaining_networks}")
 
 
-with tempfile.TemporaryDirectory(prefix="warden-smoke-") as directory:
-    config_file = Path(directory) / "envoy.yaml"
-    for mode in ("native", "baseline", "enforce", "shadow", "static_shadow"):
-        if mode == "baseline":
-            rendered = baseline
-        elif mode == "native":
-            rendered = (ROOT / "envoy/native.yaml").read_text()
-        else:
-            admission_mode = "enforce" if mode == "static_shadow" else mode
-            rendered = config.replace(marker, f'"mode": "{admission_mode}"')
-            assert rendered.count('"window_seconds": 3') == 1
-            rendered = rendered.replace('"window_seconds": 3', '"window_seconds": 10')
-            if mode == "static_shadow":
-                assert rendered.count('"log_only": false') == 1
-                assert rendered.count('"namespace": "debug"') == 1
-                rendered = rendered.replace('"log_only": false', '"log_only": true')
-                rendered = rendered.replace('"namespace": "debug"', '"operation": "eth_getBlockReceipts"')
-        config_file.write_text(rendered)
-        run(mode, config_file)
+def main():
+    config = (ROOT / "envoy/envoy.yaml").read_text()
+    marker = '"mode": "enforce"'
+    if not __debug__:
+        raise RuntimeError("smoke checks require assertions to be enabled")
+    assert config.count(marker) == 1
+    wasm = '          - name: envoy.filters.http.wasm\n'
+    router = '          - name: envoy.filters.http.router\n'
+    assert config.count(wasm) == 1 and config.count(router) == 1
+    start = config.index(wasm)
+    end = config.index(router, start)
+    assert sum(line.startswith("          -") for line in config[start:end].splitlines()) == 1, "unexpected filter between WASM and router"
+    baseline = (ROOT / "envoy/buffer-only.yaml").read_text()
+    assert baseline == config[:start] + config[end:], "buffer-only configuration differs beyond the WASM filter"
+
+    with tempfile.TemporaryDirectory(prefix="warden-smoke-") as directory:
+        config_file = Path(directory) / "envoy.yaml"
+        for mode in ("native", "baseline", "enforce", "shadow", "static_shadow"):
+            if mode == "baseline":
+                rendered = baseline
+            elif mode == "native":
+                rendered = (ROOT / "envoy/native.yaml").read_text()
+                check_native_policy(rendered)
+            else:
+                admission_mode = "enforce" if mode == "static_shadow" else mode
+                rendered = config.replace(marker, f'"mode": "{admission_mode}"')
+                assert rendered.count('"window_seconds": 3') == 1
+                rendered = rendered.replace('"window_seconds": 3', '"window_seconds": 10')
+                if mode == "static_shadow":
+                    assert rendered.count('"log_only": false') == 1
+                    assert rendered.count('"namespace": "debug"') == 1
+                    rendered = rendered.replace('"log_only": false', '"log_only": true')
+                    rendered = rendered.replace('"namespace": "debug"', '"operation": "eth_getBlockReceipts"')
+            config_file.write_text(rendered)
+            run(mode, config_file)
+
+
+if __name__ == '__main__':
+    main()

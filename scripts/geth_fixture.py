@@ -1,6 +1,6 @@
 GETH_IMAGE = "ethereum/client-go@sha256:737481a9112bf727fb90956f008ffc8d2e014cd27e436b2561b1d77815f358b1"
 GETH_COMMIT = "8f1cb1550562e2066276b9b815af025758e03926"
-GETH_ARGS = ["--dev", "--datadir", "/tmp/warden-geth", "--http", "--http.addr", "127.0.0.1", "--http.port", "8545", "--http.api", "eth,net,web3", "--http.vhosts", "localhost", "--ipcdisable", "--nodiscover", "--maxpeers", "0", "--discovery.dns", ""]
+GETH_ARGS = ["--dev", "--dev.period", "10", "--datadir", "/tmp/warden-geth", "--http", "--http.addr", "127.0.0.1", "--http.port", "8545", "--http.api", "eth,net,web3", "--http.vhosts", "localhost", "--ipcdisable", "--nodiscover", "--maxpeers", "0", "--discovery.dns", ""]
 
 
 def require(condition, message):

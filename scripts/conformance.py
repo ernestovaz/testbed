@@ -1,3 +1,4 @@
+import math
 from typing import NamedTuple
 
 
@@ -64,3 +65,43 @@ NATIVE_FRAMING = {
     'trailers': b'{"jsonrpc":"2.0","id":994,"method":"eth_chainId"}',
     'chunked control': b'{"jsonrpc":"2.0","id":995,"method":"eth_chainId"}',
 }
+
+
+def native_elapsed(elapsed_mono, elapsed_wall=None):
+    elapsed = (elapsed_mono,) if elapsed_wall is None else (elapsed_mono, elapsed_wall)
+    if (any(not math.isfinite(value) or not 0 <= value < 25 for value in elapsed)
+            or (elapsed_wall is not None and abs(elapsed_wall - elapsed_mono) > 1)):
+        raise RuntimeError('INCONCLUSIVE: native refill bound or clock uncertainty')
+
+
+def check_native_policy(text):
+    section = '''          - name: envoy.filters.http.local_ratelimit
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+              stat_prefix: native_rpc
+              token_bucket: { max_tokens: 1000000, tokens_per_fill: 1000000, fill_interval: 60s }
+              always_consume_default_token_bucket: false
+              filter_enabled:
+                default_value: { numerator: 100, denominator: HUNDRED }
+              filter_enforced:
+                default_value: { numerator: 100, denominator: HUNDRED }
+              descriptors:
+              - entries: [{ key: method, value: eth_getBlockReceipts }]
+                token_bucket: { max_tokens: 2, tokens_per_fill: 2, fill_interval: 60s }
+              local_rate_limit_per_downstream_connection: false
+'''
+    route = '''                  rate_limits:
+                  - actions:
+                    - metadata:
+                        descriptor_key: method
+                        source: DYNAMIC
+                        metadata_key:
+                          key: rpc_body
+                          path: [{ key: method }]
+'''
+    method = '''                - selectors: [{ key: method }]
+                  on_present: { metadata_namespace: rpc_body, key: method }
+'''
+    if not (text.count(section) == 1 and text.count('envoy.filters.http.local_ratelimit') == 1
+            and text.count(route) == 1 and text.count(method) == 1):
+        raise RuntimeError('unexpected native rate limit settings')
